@@ -26,6 +26,7 @@ We propose **CoopUQ**, a multi-robot social navigation framework that bridges un
 - **Cross-robot spatiotemporal fusion** — Neighboring features are aligned to the ego frame and fused by cross-agent spatial attention and multi-head self-attention.
 - **Stochastic forecasting with uncertainty** — A VAE decodes the future OGMs non-autoregressively; multiple samples give the predicted OGMs and their uncertainty maps.
 - **Constrained multi-agent RL** — A shared MAPPO-Lagrangian policy is constrained by a cost that penalizes entering regions predicted to be occupied or highly uncertain.
+- **5G network co-simulation (optional)** — Cross-robot feature sharing can run over a simulated 5G NR link (ns-3 5G-LENA with Sionna RT ray-traced channels in the same geometry as the Unity scene) instead of an ideal exchange, so latency, loss and stale features affect the forecasts. See [Network Co-Simulation](#network-co-simulation).
 
 ---
 
@@ -88,6 +89,8 @@ bash onpolicy/scripts/visualize.sh iid iid.mp4      # iid, ood, ood_faster or oo
 - [Directory Structure](#directory-structure)
 - [Installation](#installation)
 - [Evaluation](#evaluation)
+- [Training](#training)
+- [Network Co-Simulation](#network-co-simulation)
 - [Common Issues](#common-issues)
 
 ---
@@ -104,8 +107,26 @@ CoopUQ/
 │   ├── runner/                 #   Rollout, cost computation, evaluation loop
 │   ├── envs/                   #   Unity3D simulator interface
 │   ├── utils/                  #   Buffers, value normalization, LiDAR-to-OGM
-│   ├── scripts/                #   Evaluation scripts
+│   ├── scripts/
+│   │   ├── eval/               #   eval_unity.py, summarize_eval.py
+│   │   ├── train/              #   train_unity.py (training entry point)
+│   │   ├── eval.sh             #   Evaluation on the four settings
+│   │   └── visualize.sh        #   Top-down trajectory videos
+│   ├── config.py               #   All arguments, including the --comm_* flags
 │   └── checkpoints/            #   Checkpoint
+├── cosim/                      # Network co-simulation (Unity <-> ns-3 5G-LENA + Sionna RT)
+│   ├── comm.py                 #   Comm models (perfect / ns3 / fixed / trace), deadlines, ages, logs
+│   ├── fusion.py               #   Cooperative forecast with per-link message age
+│   ├── ns3_bridge.py           #   Lockstep TCP bridge, one ns-3 process per rollout thread
+│   ├── geometry.py, frames.py, materials.py
+│   │                           #   Unity geometry, Unity <-> Sionna frame transform, ITU materials
+│   ├── export_scene.py         #   Unity build -> Sionna RT scene (Mitsuba XML + PLY)
+│   ├── validate_scene.py       #   Checks an exported scene against the Unity geometry
+│   ├── ns3/coopuq-nr-cosim.cc  #   ns-3 5G-LENA + Sionna RT scenario
+│   ├── scenes/                 #   Exported radio scenes, one per layout
+│   └── install_ns3.sh          #   No-root installer of ns-3.49, 5G-LENA v5.3, sionna-rt 1.2.0
+├── docs/
+│   └── cosim.md                # Full co-simulation guide: install, export, timing, limits
 ├── simulator/                  # Unity3D project that generates simulation scenes
 ├── unity_envs/                 # Unity3D simulator builds (downloaded separately)
 ```
@@ -149,6 +170,8 @@ python -c "import torch; print('PyTorch:', torch.__version__); print('CUDA:', to
 python -c "import onpolicy, predictor, mlagents_envs; print('CoopUQ OK')"
 ```
 
+The network co-simulation needs a separate install; see [Network Co-Simulation](#network-co-simulation).
+
 ---
 
 ## Evaluation
@@ -166,11 +189,79 @@ bash onpolicy/scripts/eval.sh iid ood_denser
 SEED=2 EPISODES=24 BASE_PORT=19006 bash onpolicy/scripts/eval.sh
 ```
 
+Pass further arguments to `eval_unity.py` with `EXTRA`, for example a communication model:
+
+```bash
+EXTRA='--comm_model fixed --comm_latency_ms 50 --comm_loss 0.1' bash onpolicy/scripts/eval.sh iid
+```
+
 Print the summary of finished evaluations again:
 
 ```bash
 python onpolicy/scripts/eval/summarize_eval.py
 ```
+
+---
+
+## Training
+
+`onpolicy/scripts/train/train_unity.py` takes the same arguments as `eval_unity.py`, plus the
+training ones (`--num_env_steps`, `--n_rollout_threads`, `--episode_length`, ...). A full command,
+fine-tuning under recorded 5G latencies, is in [docs/cosim.md](docs/cosim.md#5-running).
+
+---
+
+## Network Co-Simulation
+
+By default (`--comm_model perfect`) every robot receives every peer's feature of the same step,
+with no latency or loss. The `cosim/` package replaces that exchange with a communication model:
+
+| `--comm_model` | What it simulates | Use for |
+|---|---|---|
+| `perfect` (default) | Ideal exchange; the original code path | Reproducing the paper |
+| `ns3` | ns-3 5G-LENA NR (robots are UEs of one gNB, an edge relay forwards each message to the peers), channels ray-traced by Sionna RT in the Unity scene's geometry | Evaluation, recording traces |
+| `fixed` | Constant latency (`--comm_latency_ms`) and loss probability (`--comm_loss`) | Ablations |
+| `trace` | Resamples latencies recorded by `ns3` runs (`--comm_trace`) | Training |
+
+For ego robot *j*, the runner fuses the newest feature of each peer *i* that arrived within
+`--comm_deadline_ms` (default 150 ms) and is at most `--comm_max_age` steps old (default 2);
+stale features are warped with the pose the peer had when it encoded them. With
+`--comm_model fixed --comm_latency_ms 0` the result is bit-identical to `perfect`.
+
+**Install** (no root; ns-3 3.49, 5G-LENA v5.3, sionna-rt 1.2.0 in its own Python 3.12 venv):
+
+```bash
+bash cosim/install_ns3.sh            # installs into ../ns3-cosim-deps/
+source ../ns3-cosim-deps/env.sh      # sets NS3_DIR, COOPUQ_SIONNA_PY, DRJIT_LIBLLVM_PATH
+```
+
+**Radio scenes.** Scenes for all released builds are in `cosim/scenes/`. They are exported from
+the Unity builds themselves, and re-exported at start-up if a build's geometry hash changed. To
+export and check them by hand:
+
+```bash
+python -m cosim.export_scene --all-released --all-configs
+python -m cosim.validate_scene [layout ...] [--sionna]
+```
+
+**Run:**
+
+```bash
+source ../ns3-cosim-deps/env.sh
+EXTRA='--comm_model ns3 --comm_payload feature_fp16 --comm_log_dir results/comm/iid_ns3' \
+    bash onpolicy/scripts/eval.sh iid
+```
+
+Network parameters go to the ns-3 scenario with `--comm_ns3_args` (e.g.
+`--comm_ns3_args="--bandwidth=40e6 --numerology=2"`). Per-run summaries, per-step age matrices and
+latency traces are written to `--comm_log_dir`.
+
+**Cost.** Live ns-3 with Sionna RT on a CPU takes roughly 0.7–2.6 s of wall time per 0.2 s
+simulation step, so use `ns3` for evaluation and `trace` or `fixed` for training. Pedestrian and
+robot blockage, inter-cell interference and payload quantization error are not modelled.
+
+See [docs/cosim.md](docs/cosim.md) for the full guide: topology, defaults, timing, payload sizes,
+measured results and limitations.
 
 ---
 
@@ -186,11 +277,18 @@ python onpolicy/scripts/eval/summarize_eval.py
 **`numpy` errors on import**
 - The code requires `numpy<2.0`; reinstall with `pip install "numpy<2.0"`.
 
+**`--comm_model`: invalid choice**
+- `cosim/` could not be imported, so only `perfect` is available. Run from the repository root or install with `pip install -e .`.
+
+**ns-3 / Sionna errors with `--comm_model ns3`**
+- Run `source ../ns3-cosim-deps/env.sh` first. The ns-3 log of each thread is in `<comm_log_dir>/<tag>/ns3_rank*.log`.
+- Sionna RT conflicts with the ML-Agents `numpy` pin, which is why it lives in its own venv; do not install it into the `coopuq` environment.
+
 ---
 
 ## Acknowledgements
 
-We sincerely thank the researchers and developers for [MAPPO](https://github.com/marlbenchmark/on-policy), [MACPO / MAPPO-Lagrangian](https://github.com/chauncygu/Multi-Agent-Constrained-Policy-Optimisation), [SOGMP](https://github.com/TempleRAIL/SOGMP), and [Unity ML-Agents](https://github.com/Unity-Technologies/ml-agents) for their amazing work.
+We sincerely thank the researchers and developers for [MAPPO](https://github.com/marlbenchmark/on-policy), [MACPO / MAPPO-Lagrangian](https://github.com/chauncygu/Multi-Agent-Constrained-Policy-Optimisation), [SOGMP](https://github.com/TempleRAIL/SOGMP), and [Unity ML-Agents](https://github.com/Unity-Technologies/ml-agents), [ns-3](https://www.nsnam.org/), [5G-LENA](https://5g-lena.cttc.es/), and [Sionna RT](https://github.com/NVlabs/sionna-rt) for their amazing work.
 
 ---
 
