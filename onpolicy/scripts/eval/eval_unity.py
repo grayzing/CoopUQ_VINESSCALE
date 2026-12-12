@@ -85,6 +85,9 @@ def parse_args(args, parser):
     parser.add_argument('--eval_traj_path', type=str, default='',
                         help="save the per-step robot and pedestrian positions of the evaluation to this "
                              ".npz, for onpolicy/scripts/render_2d.py")
+    parser.add_argument('--eval_forecast_path', type=str, default='',
+                        help="score every OGM forecast against the simulator's ground-truth occupancy "
+                             "(onpolicy/utils/forecast_metrics.py) and save the per-map statistics to this .npz")
 
     all_args = parser.parse_known_args(args)[0]
     all_args.no_graphics = True

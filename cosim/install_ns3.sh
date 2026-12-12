@@ -43,12 +43,18 @@ LLVM_SO=${DRJIT_LIBLLVM_PATH:-$(ldconfig -p | awk '/libLLVM(-[0-9]+)?\.so/{print
 # 4. the CoopUQ scenario lives in the repository; link it into scratch/ so that ./ns3 builds it
 ln -sf "$REPO/cosim/ns3/coopuq-nr-cosim.cc" "$NS3_VERSION/scratch/coopuq-nr-cosim.cc"
 
+# Only the build tools go on PATH, never sionna-env/bin: that would make `python` the Sionna 3.12 venv,
+# which has none of the RL dependencies (torch, setproctitle, mlagents-envs, ...), and break eval.sh/train.
+mkdir -p tools
+for t in cmake ctest cpack ccmake ninja; do
+    [ -x "sionna-env/bin/$t" ] && ln -sf "$DEPS/sionna-env/bin/$t" "tools/$t"
+done
 cat > env.sh <<EOF
 # source this file before running the co-simulator
 export NS3_DIR="$DEPS/$NS3_VERSION"
 export COOPUQ_SIONNA_PY="$PY"
 export DRJIT_LIBLLVM_PATH="$LLVM_SO"
-export PATH="$DEPS/sionna-env/bin:\$PATH"
+export PATH="$DEPS/tools:\$PATH"
 EOF
 source env.sh
 
