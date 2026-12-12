@@ -394,10 +394,26 @@ class UnityCRunner(CRunner):
         traj_path = self.all_args.eval_traj_path
         traj = {'robot': [], 'goal': [], 'human': [], 'human_yaw': [], 'done': [], 'reward': []}
 
+        # --eval_forecast_path: WMSE / SSIM / IoU of the forecasts against the simulator's occupancy
+        forecast_path = getattr(self.all_args, 'eval_forecast_path', '')
+        scorer = None
+        if forecast_path:
+            from onpolicy.utils.forecast_metrics import ForecastScorer
+            scorer = ForecastScorer(self.n_eval_rollout_threads, self.num_agents, self.resolution)
+        h_ogm, w_ogm = self.gt_ogm_size
+
+        def score_forecasts(raw_obs, vec_obs, ogm_pred, dones=None):
+            raw = np.asarray(raw_obs)
+            sem = raw[:, :, -1, :h_ogm * w_ogm].reshape(self.n_eval_rollout_threads, self.num_agents, h_ogm, w_ogm)
+            pred = ogm_pred[:, :, :, 0] if ogm_pred.ndim == 6 else ogm_pred
+            scorer.update(sem, vec_obs[:, :, -1][:, :, [0, 2]], pred, dones)
+
         eval_obs = self.eval_envs.reset()
         ogm_obs, lidar, vec_obs, human_obs = self.prepare_obs(eval_obs)
 
         ogm_pred, ogm_pred_entropy, costs = self.predict_occupancy(lidar, vec_obs, is_eval=True)
+        if scorer is not None:
+            score_forecasts(eval_obs, vec_obs, ogm_pred)
         eval_obs = np.concatenate((ogm_pred.reshape(self.n_eval_rollout_threads, self.num_agents, -1), vec_obs.reshape(self.n_eval_rollout_threads, self.num_agents, -1)), axis=-1)
 
         for eval_episode in range(self.all_args.eval_episodes):
@@ -446,6 +462,8 @@ class UnityCRunner(CRunner):
                     traj['reward'].append(np.asarray(eval_rewards).reshape(self.n_eval_rollout_threads, -1).astype(np.float32))
 
                 ogm_pred, ogm_pred_entropy, costs = self.predict_occupancy(lidar, vec_obs, is_eval=True, dones=eval_dones)
+                if scorer is not None:
+                    score_forecasts(eval_obs, vec_obs, ogm_pred, eval_dones)
                 eval_obs = np.concatenate((ogm_pred.reshape(self.n_eval_rollout_threads, self.num_agents, -1), vec_obs.reshape(self.n_eval_rollout_threads, self.num_agents, -1)), axis=-1)
 
                 eval_rnn_states[eval_dones == True] = np.zeros(((eval_dones == True).sum(), self.recurrent_N, self.hidden_size), dtype=np.float32)
@@ -587,6 +605,9 @@ class UnityCRunner(CRunner):
             )
         self.eval_log_file.write(log_message)
         self.eval_log_file.flush()
+        if scorer is not None:
+            n = scorer.save(forecast_path)
+            print(f'[forecast] {n} scored maps -> {forecast_path}')
         if traj_path:
             np.savez_compressed(traj_path, scene=np.array(self.all_args.eval_scenes),
                                 **{k: np.stack(v, axis=1) for k, v in traj.items()})

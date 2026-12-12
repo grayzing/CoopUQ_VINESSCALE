@@ -20,7 +20,7 @@ Unity step k (0.2 s) --poses--> Python runner --STEP/U/M--> ns-3 (one process pe
 
 ```bash
 bash cosim/install_ns3.sh            # -> ../ns3-cosim-deps/{sionna-env, ns-3.49, env.sh}
-source ../ns3-cosim-deps/env.sh      # NS3_DIR, COOPUQ_SIONNA_PY, DRJIT_LIBLLVM_PATH, PATH
+source ../ns3-cosim-deps/env.sh      # NS3_DIR, COOPUQ_SIONNA_PY, DRJIT_LIBLLVM_PATH, PATH (cmake/ninja only)
 ```
 
 What it installs (versions were checked when this was written):

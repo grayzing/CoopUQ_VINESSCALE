@@ -63,6 +63,9 @@ def add_comm_args(parser):
                    help="Sionna scene XML for every thread (default: the one exported for each thread's build)")
     g.add_argument("--comm_log_dir", type=str, default="",
                    help="write per-step link records, a summary and (ns3) a latency trace here")
+    g.add_argument("--comm_prb_log", action="store_true", default=False,
+                   help="ns3 model: write the PRBs of every transport block and slot to "
+                        "<comm_log_dir>/<tag>/prb_rank<r>_{tb,slot}.csv (+ _meta.json); see cosim/analyze_prb.py")
     g.add_argument("--comm_trace", type=str, default="", help="trace model: glob of comm_trace_*.npz files")
     g.add_argument("--comm_latency_ms", type=float, default=20.0, help="fixed model: one-way latency")
     g.add_argument("--comm_loss", type=float, default=0.0, help="fixed model: message loss probability")
@@ -318,8 +321,14 @@ class Ns3Comm(CommBase):
             else:
                 raise ValueError("--comm_model ns3 needs the Unity build of each thread or --comm_scene")
             port = args.comm_base_port + b + (1000 if tag == "train" else 0) if args.comm_base_port else 0
+            extra_b = list(extra)
+            if getattr(args, "comm_prb_log", False):
+                if not log_dir:
+                    raise ValueError("--comm_prb_log needs --comm_log_dir")
+                (Path(log_dir) / tag).mkdir(parents=True, exist_ok=True)
+                extra_b.append(f"--prbLog={(Path(log_dir) / tag / f'prb_rank{b}').resolve()}")
             self.links.append(Ns3Link(scene, n_agents, rank=b, port=port, step_s=self.dt,
-                                      seed=int(getattr(args, "seed", 1)), extra_args=extra,
+                                      seed=int(getattr(args, "seed", 1)), extra_args=extra_b,
                                       ns3_dir=args.comm_ns3_dir or None,
                                       log_dir=(Path(log_dir) / tag) if log_dir else None))
             print(f"[cosim] ns-3 thread {b}: scene {scene}, {n_agents} UEs, "

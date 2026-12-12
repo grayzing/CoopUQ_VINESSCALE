@@ -20,6 +20,14 @@
 // and CLOSE ends the program. All times are ns-3 simulated times (ns); the bridge maps Unity step k
 // to t = T0 + k * 0.2 s.
 //
+// Duplexing (--duplex): TDD uses one BWP of --bandwidth with --tddPattern. FDD uses one CC with two
+// BWPs of --bandwidth each (2 x --bandwidth in total): BWP 0 is DL-only, BWP 1 is UL-only; 5G-LENA
+// (>= v5.3) derives the UE's UL BWP and bearer routing from the cell configuration.
+//
+// PRB log (--prbLog=<base>): <base>_tb.csv has one row per received transport block (DL at the UE,
+// UL at the gNB) with the RBs and OFDM symbols it occupied, <base>_slot.csv one row per gNB slot with
+// data (used RB x symbols and the size of the grid), <base>_meta.json the grid of every BWP.
+//
 // Channel: ns3::SionnaRtSpectrumPropagationLossModel (ns-3 >= 3.48, spectrum module) with the
 // subclass CoopUqSionnaRtChannelModel below, which (a) keeps the Sionna scene loaded instead of
 // re-parsing the XML for every link and (b) recomputes the paths of a link when one of its ends
@@ -42,6 +50,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <netinet/in.h>
@@ -379,6 +388,8 @@ static std::vector<uint64_t> g_ulSent; // UDP payload bytes handed to the UE soc
 static std::vector<uint64_t> g_ulRecv; // received at the relay (cumulative)
 static std::vector<Delivery> g_deliveries;
 static uint32_t g_fragSize = 1400;
+static std::ofstream g_prbTb;   // --prbLog: one row per received transport block
+static std::ofstream g_prbSlot; // --prbLog: one row per gNB slot with data
 // reassembly: (dst, src, epoch, seq) -> fragments received
 static std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, std::pair<uint32_t, Time>> g_reasm;
 
@@ -455,9 +466,63 @@ UeRx(uint32_t ue, Ptr<Socket> s)
     }
 }
 
+// 5G-LENA fires RxPacketTrace once per packet of a TB (a UL TB often carries two MAC PDUs), so
+// the TB is identified by its slot, start symbol, HARQ process and redundancy version
+static bool
+FirstOfTb(bool ul, uint32_t ue, const RxPacketTraceParams& p)
+{
+    static std::map<std::tuple<bool, uint32_t, uint16_t>, std::tuple<uint32_t, uint8_t, uint16_t, uint8_t, uint8_t, uint8_t>> last;
+    auto id = std::make_tuple(p.m_frameNum, p.m_subframeNum, p.m_slotNum, p.m_symStart, p.m_harqProcessId, p.m_rv);
+    auto& l = last[std::make_tuple(ul, ue, p.m_bwpId)];
+    if (l == id)
+    {
+        return false;
+    }
+    l = id;
+    return true;
+}
+
+static void
+PrbTbRow(const char* dir, uint32_t ue, const RxPacketTraceParams& p)
+{
+    if (!g_prbTb.is_open())
+    {
+        return;
+    }
+    g_prbTb << Simulator::Now().GetNanoSeconds() << "," << dir << "," << ue << "," << p.m_rnti << ","
+            << p.m_bwpId << "," << p.m_frameNum << "," << +p.m_subframeNum << "," << p.m_slotNum << ","
+            << +p.m_symStart << "," << +p.m_numSym << "," << p.m_rbAssignedNum << "," << p.m_tbSize
+            << "," << +p.m_mcs << "," << +p.m_rv << "," << (p.m_corrupt ? 1 : 0) << ","
+            << (p.m_sinr > 0 ? 10 * std::log10(p.m_sinr) : NAN) << "\n";
+}
+
+static void
+PrbSlotRow(const SfnSf& sfn,
+           uint32_t activeUe,
+           uint32_t usedReg,
+           uint32_t usedSym,
+           uint32_t availRb,
+           uint32_t availSym,
+           uint16_t bwpId,
+           uint16_t /* cellId */)
+{
+    if (usedReg == 0)
+    {
+        return; // empty slots are implied by the grid in _meta.json
+    }
+    g_prbSlot << Simulator::Now().GetNanoSeconds() << "," << bwpId << "," << sfn.GetFrame() << ","
+              << +sfn.GetSubframe() << "," << +sfn.GetSlot() << "," << activeUe << "," << usedReg << ","
+              << usedSym << "," << availRb << "," << availSym << "\n";
+}
+
 static void
 UeRxTrace(uint32_t ue, RxPacketTraceParams p)
 {
+    if (!FirstOfTb(false, ue, p))
+    {
+        return;
+    }
+    PrbTbRow("DL", ue, p);
     auto& s = g_stats[ue];
     if (p.m_sinr > 0)
     {
@@ -477,6 +542,11 @@ GnbRxTrace(RxPacketTraceParams p)
         auto rrc = g_ueDevs.Get(i)->GetObject<NrUeNetDevice>()->GetRrc();
         if (rrc && rrc->GetRnti() == p.m_rnti)
         {
+            if (!FirstOfTb(true, i, p))
+            {
+                return;
+            }
+            PrbTbRow("UL", i, p);
             auto& s = g_stats[i];
             if (p.m_sinr > 0)
             {
@@ -562,6 +632,8 @@ main(int argc, char* argv[])
     uint16_t port = 0;
     uint32_t seed = 1, run = 1;
     double maxPaths = 500;
+    std::string duplex = "TDD";
+    std::string prbLog;
 
     CommandLine cmd(__FILE__);
     cmd.AddValue("scene", "Sionna RT scene XML (cosim/scenes/<layout>/<layout>.xml)", scene);
@@ -574,7 +646,11 @@ main(int argc, char* argv[])
     cmd.AddValue("numerology", "NR numerology mu (SCS = 15 * 2^mu kHz)", numerology);
     cmd.AddValue("gnbTxPower", "gNB transmit power (dBm)", gnbTxPower);
     cmd.AddValue("ueTxPower", "UE transmit power (dBm)", ueTxPower);
-    cmd.AddValue("tddPattern", "TDD pattern, e.g. DL|DL|DL|F|UL|", pattern);
+    cmd.AddValue("tddPattern", "TDD pattern, e.g. DL|DL|DL|F|UL| (ignored with --duplex=FDD)", pattern);
+    cmd.AddValue("duplex",
+                 "TDD (one BWP of --bandwidth) or FDD (DL BWP + UL BWP, each of --bandwidth)",
+                 duplex);
+    cmd.AddValue("prbLog", "write PRB usage to <prbLog>_tb.csv, _slot.csv, _meta.json", prbLog);
     cmd.AddValue("rlc", "RLC mode for all bearers: AM or UM", rlc);
     cmd.AddValue("scheduler", "MAC scheduler TypeId", scheduler);
     cmd.AddValue("gnbRows", "gNB UPA rows", gnbRows);
@@ -595,6 +671,8 @@ main(int argc, char* argv[])
     cmd.Parse(argc, argv);
     NS_ABORT_MSG_IF(scene.empty(), "--scene is required");
     NS_ABORT_MSG_IF(numUes == 0 || numUes > 32, "1..32 UEs supported");
+    NS_ABORT_MSG_IF(duplex != "TDD" && duplex != "FDD", "--duplex must be TDD or FDD");
+    const bool fdd = duplex == "FDD";
 
     RngSeedManager::SetSeed(seed);
     RngSeedManager::SetRun(run);
@@ -636,14 +714,33 @@ main(int argc, char* argv[])
     nr->SetEpcHelper(epc);
 
     CcBwpCreator ccBwpCreator;
-    CcBwpCreator::SimpleOperationBandConf bandConf(frequency, bandwidth, 1);
+    // FDD: one CC of 2 x bandwidth split into a DL BWP (index 0) and a UL BWP (index 1)
+    CcBwpCreator::SimpleOperationBandConf bandConf(frequency, fdd ? 2 * bandwidth : bandwidth, 1);
+    bandConf.m_numBwp = fdd ? 2 : 1;
     OperationBandInfo band = ccBwpCreator.CreateOperationBandContiguousCc(bandConf);
     Ptr<NrChannelHelper> ch = CreateObject<NrChannelHelper>();
     ch->SetAttribute("ChannelModel", StringValue("SionnaRT"));
     ch->SetAttribute("AddFilters", UintegerValue(NrChannelHelper::CSIRS | NrChannelHelper::SIDELINK));
     ch->ConfigureSpectrumFactory(SionnaRtSpectrumPropagationLossModel::GetTypeId());
-    ch->AssignChannelsToBands({band}, NrChannelHelper::INIT_FADING);
+    // One channel per BWP, as NrChannelHelper::AssignChannelsToBands does, but each with its own
+    // channel model: the PointerValue default of ...::ChannelModel holds a single object, which the
+    // second BWP (FDD) would share and fail to aggregate. Re-setting the default creates a new one.
     BandwidthPartInfoPtrVector allBwps = CcBwpCreator::GetAllBwps({band});
+    for (auto& bwpRef : allBwps)
+    {
+        auto& bwp = bwpRef.get();
+        Config::SetDefault("ns3::SionnaRtSpectrumPropagationLossModel::ChannelModel",
+                           StringValue("ns3::CoopUqSionnaRtChannelModel"));
+        Ptr<SpectrumChannel> sc = ch->CreateChannel(NrChannelHelper::INIT_FADING);
+        auto pa = sc->GetPhasedArraySpectrumPropagationLossModel();
+        NS_ABORT_MSG_IF(!pa, "no phased-array spectrum model on the channel");
+        if (auto mc = pa->GetObject<MatrixBasedChannelModel>())
+        {
+            mc->SetAttributeFailSafe("Frequency", DoubleValue(bwp->m_centralFrequency));
+        }
+        pa->SetAttributeFailSafe("Frequency", DoubleValue(bwp->m_centralFrequency));
+        bwp->SetChannel(sc);
+    }
 
     SionnaRtChannelModel::RtPathSolverConfig rtCfg;
     rtCfg.maxDepth = maxDepth;
@@ -681,6 +778,15 @@ main(int argc, char* argv[])
 
     NetDeviceContainer gnbDevs = nr->InstallGnbDevice(gnbNodes, allBwps);
     g_ueDevs = nr->InstallUeDevice(g_ueNodes, allBwps);
+    const std::string dlOnly = "DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|";
+    const std::string ulOnly = "UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|";
+    const uint32_t nBwp = NrHelper::GetNumberBwp(gnbDevs.Get(0));
+    if (fdd)
+    {
+        NS_ABORT_MSG_IF(nBwp != 2, "FDD needs 2 BWPs, got " << nBwp);
+        NrHelper::GetGnbPhy(gnbDevs.Get(0), 0)->SetAttribute("Pattern", StringValue(dlOnly));
+        NrHelper::GetGnbPhy(gnbDevs.Get(0), 1)->SetAttribute("Pattern", StringValue(ulOnly));
+    }
     int64_t stream = 1;
     stream += nr->AssignStreams(gnbDevs, stream);
     stream += nr->AssignStreams(g_ueDevs, stream);
@@ -718,13 +824,45 @@ main(int argc, char* argv[])
         Ptr<Socket> tx = Socket::CreateSocket(g_ueNodes.Get(i), UdpSocketFactory::GetTypeId());
         tx->Bind();
         g_ueTx.push_back(tx);
-        NrHelper::GetUePhy(g_ueDevs.Get(i), 0)
-            ->GetSpectrumPhy()
-            ->TraceConnectWithoutContext("RxPacketTraceUe", MakeBoundCallback(&UeRxTrace, i));
+        for (uint32_t b = 0; b < nBwp; ++b) // FDD: DL arrives on BWP 0, but trace every BWP
+        {
+            NrHelper::GetUePhy(g_ueDevs.Get(i), b)
+                ->GetSpectrumPhy()
+                ->TraceConnectWithoutContext("RxPacketTraceUe", MakeBoundCallback(&UeRxTrace, i));
+        }
     }
-    NrHelper::GetGnbPhy(gnbDevs.Get(0), 0)
-        ->GetSpectrumPhy()
-        ->TraceConnectWithoutContext("RxPacketTraceGnb", MakeCallback(&GnbRxTrace));
+    for (uint32_t b = 0; b < nBwp; ++b) // FDD: UL arrives on BWP 1
+    {
+        NrHelper::GetGnbPhy(gnbDevs.Get(0), b)
+            ->GetSpectrumPhy()
+            ->TraceConnectWithoutContext("RxPacketTraceGnb", MakeCallback(&GnbRxTrace));
+    }
+    if (!prbLog.empty())
+    {
+        g_prbTb.open(prbLog + "_tb.csv");
+        g_prbSlot.open(prbLog + "_slot.csv");
+        NS_ABORT_MSG_IF(!g_prbTb || !g_prbSlot, "cannot write --prbLog " << prbLog);
+        g_prbTb << "t_ns,dir,ue,rnti,bwp,frame,subframe,slot,sym_start,num_sym,n_rb,tb_bytes,mcs,rv,"
+                   "corrupt,sinr_db\n";
+        g_prbSlot << "t_ns,bwp,frame,subframe,slot,active_ues,used_rb_sym,used_sym,avail_rb,"
+                     "avail_sym\n";
+        std::ofstream meta(prbLog + "_meta.json");
+        meta << "{\"duplex\": \"" << duplex << "\", \"numerology\": " << numerology
+             << ", \"slot_ns\": " << (1000000 >> numerology) << ", \"frequency\": " << frequency
+             << ", \"bandwidth_per_bwp\": " << bandwidth << ", \"num_ues\": " << numUes
+             << ", \"t0_ns\": " << static_cast<int64_t>(t0 * 1e9) << ", \"bwps\": [";
+        for (uint32_t b = 0; b < nBwp; ++b)
+        {
+            auto phy = NrHelper::GetGnbPhy(gnbDevs.Get(0), b);
+            StringValue pat;
+            phy->GetAttribute("Pattern", pat);
+            meta << (b ? ", " : "") << "{\"bwp\": " << b << ", \"n_rb\": " << phy->GetRbNum()
+                 << ", \"sym_per_slot\": " << phy->GetSymbolsPerSlot() << ", \"pattern\": \""
+                 << pat.Get() << "\", \"center_hz\": " << phy->GetCentralFrequency() << "}";
+            phy->TraceConnectWithoutContext("SlotDataStats", MakeCallback(&PrbSlotRow));
+        }
+        meta << "]}\n";
+    }
 
     // attach / warm up until Unity step 0
     auto wall0 = std::chrono::steady_clock::now();
@@ -854,6 +992,8 @@ main(int argc, char* argv[])
         }
     }
     free(line);
+    g_prbTb.close();
+    g_prbSlot.close();
     close(fd);
     close(srv);
     Simulator::Destroy();
