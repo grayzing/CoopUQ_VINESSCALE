@@ -34,8 +34,8 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from onpolicy.scripts.eval.summarize_eval import read_counts  # noqa: E402
 
-CONDS = ["perfect", "fixed100", "ns3_n78"]
-LABEL = {"perfect": "Perfect", "fixed100": "Fixed 100 ms", "ns3_n78": "ns-3 n78"}
+CONDS = ["perfect", "fixed100", "fixed150", "ns3_n78"]
+LABEL = {"perfect": "Perfect", "fixed100": "Fixed 100 ms", "fixed150": "Fixed 150 ms", "ns3_n78": "ns-3 n78"}
 FAMILIES = ["ood", "ood_denser", "ood_faster"]
 FAM_LABEL = {"ood": "unseen layouts", "ood_denser": "denser crowds", "ood_faster": "faster pedestrians"}
 EVENTS = ["success", "obstacle_collision", "npc_collision", "robot_collision", "timeout"]
@@ -92,26 +92,49 @@ def forecast(files, horizons=(1, 5)):
     return out
 
 
+LAT_Q = ("mean", "p50", "p90", "p95", "p99")
+
+
 def comm(files):
-    acc, steps = defaultdict(float), 0
+    """Step-weighted means over the chunks. End-to-end latency (send at the robot -> gNB relay -> receiving
+    robot) of the delivered messages, as the chunks' percentiles; delivery ratio and application goodput
+    from the message counts; throughput / BLER / MCS / UL backlog from ns-3's per-UE reports (summaries
+    written since these fields exist)."""
+    acc, w, steps = defaultdict(float), defaultdict(float), 0
+    add = lambda key, v, k: (acc.__setitem__(key, acc[key] + v * k), w.__setitem__(key, w[key] + k)) \
+        if v is not None and np.isfinite(v) else None
     for f in files:
         s = json.load(open(f))
         k = s["steps"]
         steps += k
         for key in ("fresh_frac", "stale_frac", "dropped_frac"):
             acc[key] += s[key] * k
-        for p in ("p50", "p99"):
-            v = s.get("latency_ms", {}).get(p)
-            if v is not None and np.isfinite(v):
-                acc["lat_" + p] += v * k
-                acc["lat_w_" + p] += k
+        for p in LAT_Q:
+            add(f"lat_{p}_ms", s.get("latency_ms", {}).get(p), k)
+        n = s.get("num_agents") or _robots(f)
+        pairs = s.get("pairs_sent", s["sent_msgs"] * (n - 1))
+        if pairs:
+            add("delivery_ratio", s["delivered_msgs"] / pairs, k)
+        if s.get("payload_bytes"):
+            dur = k * 0.2
+            add("goodput_rx_mbps", s["delivered_msgs"] * s["payload_bytes"] * 8 / dur / 1e6, k)
+            add("offered_rx_mbps", pairs * s["payload_bytes"] * 8 / dur / 1e6, k)
+        for b, v in s.get("delivered_within_ms", {}).items():
+            add(f"within_{b}ms", v, k)
+        for key, v in s.get("throughput_mbps", {}).items():
+            add(f"tput_{key}_mbps", v, k)
+        for key, v in s.get("phy", {}).items():
+            add(key, v, k)
     if not steps:
         return None
     out = {k.replace("_frac", ""): acc[k] / steps for k in ("fresh_frac", "stale_frac", "dropped_frac")}
-    for p in ("p50", "p99"):
-        if acc["lat_w_" + p]:
-            out["lat_" + p + "_ms"] = acc["lat_" + p] / acc["lat_w_" + p]
+    out.update({key: acc[key] / w[key] for key in w if w[key]})
     return out
+
+
+def _robots(path):
+    m = re.search(r"_n(\d+)_L", str(path))
+    return int(m[1]) if m else 3
 
 
 def prb(files):
@@ -127,14 +150,9 @@ def prb(files):
                 prb_ul_robot=np.mean(per_robot["UL"]), prb_dl_robot=np.mean(per_robot["DL"]))
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("root")
-    ap.add_argument("--out", default=None)
-    args = ap.parse_args()
-    root = Path(args.root)
-    out = args.out or str(root / "matrix")
-
+def collect(root):
+    """(per-test rows, per-test-and-family rows) of one results root."""
+    root = Path(root)
     chunks = defaultdict(lambda: defaultdict(list))   # (cond, n, fam) -> kind -> files
     for cdir in sorted(p for p in root.iterdir() if p.is_dir()):
         for f in glob.glob(str(cdir / "evaluating_*_seed_*.txt")):
@@ -171,6 +189,17 @@ def main():
             if v:
                 row[k] = float(np.sum(v)) if k in ("chunks", "episodes") or k.startswith("maps") else float(np.mean(v))
         rows.append(row)
+    return rows, fam_rows
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("root")
+    ap.add_argument("--out", default=None)
+    args = ap.parse_args()
+    root = Path(args.root)
+    out = args.out or str(root / "matrix")
+    rows, fam_rows = collect(root)
 
     for path, data in ((f"{out}.csv", rows), (f"{out}_family.csv", fam_rows)):
         if data:
