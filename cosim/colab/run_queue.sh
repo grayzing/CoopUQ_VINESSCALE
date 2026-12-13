@@ -3,7 +3,10 @@
 #
 #   bash cosim/colab/run_queue.sh <P> <condition>:<layout>:<chunk> ...                     (iid, 3 robots)
 #   bash cosim/colab/run_queue.sh <P> <condition>:<setting>:<robots>:<layout>:<chunk> ...
-#   e.g. bash cosim/colab/run_queue.sh 2 ns3_n78:1:0 ns3_n78:1:1 perfect:ood_denser:10:2:3
+#   bash cosim/colab/run_queue.sh <P> <condition>:<setting>:<robots>:<layout>:<chunk>:<seed> ...
+#   e.g. bash cosim/colab/run_queue.sh 2 ns3_n78:1:0 ns3_n78:1:1 perfect:ood_denser:10:2:3 fixed150:ood:5:1:0:2
+# A seed field (trial) other than 1 runs with SEED=<seed>, writes to ${OUT_ROOT}_seed<seed> and names
+# the job <...>_s<seed>; seed 1 (or none) is the original protocol.
 # CHUNK_EPISODES (run_eval.sh) is passed through.
 #
 # Each job gets its own Unity port range (BASE_PORT = PORT0 + 100 * job index, PORT0 default 19000;
@@ -24,9 +27,11 @@ mkdir -p "$LOG_DIR"
 
 run_one() {
     local idx=$1 spec=$2
-    local cond fam robots layout chunk name
-    if [ "$(tr -cd : <<< "$spec" | wc -c)" = 4 ]; then
-        IFS=: read -r cond fam robots layout chunk <<< "$spec"
+    local cond fam robots layout chunk name seed=1
+    local out=${OUT_ROOT:-$ROOT/results/colab}
+    if [ "$(tr -cd : <<< "$spec" | wc -c)" -ge 4 ]; then
+        IFS=: read -r cond fam robots layout chunk seed <<< "$spec"
+        seed=${seed:-1}
         name="${cond}_${fam}_n${robots}_L${layout}c${chunk}"
     else
         IFS=: read -r cond layout chunk <<< "$spec"
@@ -34,7 +39,14 @@ run_one() {
     fi
     local exp=$name
     [ "$robots" = 3 ] && exp=${name/_n3_L/_L}
-    if grep -q " end $name rc=0 " "$LOG_DIR/queue.txt" 2>/dev/null || pgrep -f "^rmappo-unity-${exp}@" >/dev/null; then
+    if [ "$seed" != 1 ]; then
+        name=${name}_s${seed}
+        out=${out}_seed${seed}
+    fi
+    # an evaluation of this job still running: its process title is rmappo-unity-<exp>@seed<its seed>
+    # (run_eval.sh passes --user_name seed<SEED>; the seed includes the layout and chunk offsets)
+    local pseed=$(( seed + 1000 * (layout - 1) + 100 * chunk ))
+    if grep -q " end $name rc=0 " "$LOG_DIR/queue.txt" 2>/dev/null || pgrep -f "^rmappo-unity-${exp}@seed${pseed}\$" >/dev/null; then
         return 0
     fi
     # wait for a free slot (counting evaluations of every queue on the machine), one starter at a time
@@ -42,7 +54,7 @@ run_one() {
     flock 9
     while [ "$(pgrep -fc '^bash [^ ]*cosim/colab/run_eval.sh')" -ge "$P" ]; do sleep 20; done
     echo "$(date -u +%FT%TZ) start $name" >> "$LOG_DIR/queue.txt"
-    LAYOUT=$layout NUM_ROBOTS=$robots CHUNK=$chunk BASE_PORT=$(( PORT0 + 100 * idx )) \
+    SEED=$seed OUT_ROOT=$out LAYOUT=$layout NUM_ROBOTS=$robots CHUNK=$chunk BASE_PORT=$(( PORT0 + 100 * idx )) \
         bash "$ROOT/cosim/colab/run_eval.sh" "$cond" "$fam" > "$LOG_DIR/$name.log" 2>&1 &
     local pid=$!
     sleep 30                                   # let it appear in the process list before the next starter

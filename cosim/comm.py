@@ -142,6 +142,7 @@ class CommBase:
         self.history = FeatureHistory(self.max_age)
         self.stats = defaultdict(float)
         self.lat = []
+        self.msg_rows = []   # (b, src, dst, epoch, seq, t_send, t_rx) of every delivery, for comm_msgs_<tag>.npz
         self.log_rows = []
         self.payload = None
         seed = args.comm_seed if getattr(args, "comm_seed", -1) >= 0 else int(getattr(args, "seed", 1))
@@ -183,6 +184,7 @@ class CommBase:
                 t_send = self.sent.get((b, src, ep, seq))
                 if t_send is not None:
                     self.lat.append(t_rx - t_send)
+                    self.msg_rows.append((b, src, dst, ep, seq, t_send, t_rx))
         sel = np.full((self.n_envs, N, N), -1, np.int64)
         for b in range(self.n_envs):
             for j in range(N):
@@ -229,9 +231,25 @@ class CommBase:
                "fresh_frac": s.get("fresh", 0) / n, "stale_frac": s.get("stale", 0) / n,
                "dropped_frac": s.get("dropped", 0) / n,
                "mean_age_steps_used": s.get("age_sum_steps", 0) / max(s.get("fresh", 0) + s.get("stale", 0), 1),
-               "latency_ms": {q: float(np.percentile(lat, p) * 1e3) for q, p in
-                              (("p50", 50), ("p90", 90), ("p99", 99), ("max", 100))} if lat.size else {},
+               "latency_ms": dict({q: float(np.percentile(lat, p) * 1e3) for q, p in
+                                   (("p50", 50), ("p90", 90), ("p95", 95), ("p99", 99), ("max", 100))},
+                                  mean=float(lat.mean() * 1e3), min=float(lat.min() * 1e3)) if lat.size else {},
                "delivered_msgs": int(lat.size), "sent_msgs": len(self.sent)}
+        # end-to-end latency over every (sender, receiver) pair a message was meant for: undelivered
+        # pairs count as infinite, so the fractions below are delivery ratios within a latency bound
+        n_pairs = len(self.sent) * (self.n_agents - 1)
+        if n_pairs:
+            out["pairs_sent"] = n_pairs
+            out["delivery_ratio"] = lat.size / n_pairs
+            out["delivered_within_ms"] = {str(b): float((lat <= b / 1e3 + 1e-9).sum() / n_pairs)
+                                          for b in (50, 100, 150, 200, 400, 1000)}
+        # application goodput: message bytes delivered to receivers per second of simulated time
+        dur = max(s.get("steps", 0), 1) * self.dt * self.n_envs      # rates per environment (= per cell)
+        if self.payload:
+            out["goodput_mbps"] = {"offered_tx": len(self.sent) * self.payload * 8 / dur / 1e6,
+                                   "offered_rx": n_pairs * self.payload * 8 / dur / 1e6,
+                                   "delivered_rx": lat.size * self.payload * 8 / dur / 1e6,
+                                   "delivered_rx_per_robot": lat.size * self.payload * 8 / dur / 1e6 / self.n_agents}
         for key in ("wall_ms", "raytrace_ms", "n_raytrace"):
             if key in s:
                 out[key + "_per_step"] = s[key] / max(s.get("steps", 1), 1)
@@ -246,6 +264,12 @@ class CommBase:
         with open(Path(d) / f"comm_steps_{self.tag}.jsonl", "w") as f:
             for r in self.log_rows:
                 f.write(json.dumps(r) + "\n")
+        if self.msg_rows:
+            m = np.asarray(self.msg_rows, float)
+            np.savez_compressed(Path(d) / f"comm_msgs_{self.tag}.npz", env=m[:, 0].astype(np.int16),
+                                src=m[:, 1].astype(np.int16), dst=m[:, 2].astype(np.int16),
+                                epoch=m[:, 3].astype(np.int32), seq=m[:, 4].astype(np.int32),
+                                t_send_s=m[:, 5], t_rx_s=m[:, 6], payload_bytes=self.payload, time_step=self.dt)
 
 
 class FixedComm(CommBase):
@@ -298,6 +322,11 @@ class TraceComm(CommBase):
         return out, {}
 
 
+# per-UE fields of ns-3's step report (cosim/ns3_bridge.LinkStats), kept per step in comm_link_<tag>.npz
+LINK_FIELDS = ("ul_bytes", "dl_bytes", "dl_sinr_db", "ul_sinr_db", "dl_tb", "dl_tb_err", "ul_tb", "ul_tb_err",
+               "dl_mcs", "ul_mcs", "ul_backlog_bytes")
+
+
 class Ns3Comm(CommBase):
     name = "ns3"
 
@@ -335,6 +364,7 @@ class Ns3Comm(CommBase):
                   f"control port {self.links[-1].ready['port']}")
         print(f"[cosim] {n_envs} ns-3 processes ready in {time.time() - t_start:.1f} s")
         self.trace = []
+        self.link_rows = []  # per step: (n_envs, n_ues, len(LINK_FIELDS)) from ns-3's per-UE report
         atexit.register(self.close)
         self._closed = False
 
@@ -357,8 +387,9 @@ class Ns3Comm(CommBase):
             link.send_step(k, p, out_msgs[b])
         res = [link.recv_step() for link in self.links]
         deliveries = []
-        info = {"wall_ms": 0.0, "raytrace_ms": 0.0, "n_raytrace": 0}
+        info = {"wall_ms": 0.0, "raytrace_ms": 0.0, "n_raytrace": 0, "ul_bytes": 0.0, "dl_bytes": 0.0}
         sinr_dl, sinr_ul = [], []
+        link_step = []
         for b, (link, r) in enumerate(zip(self.links, res)):
             dl = []
             for d in r.deliveries:
@@ -378,6 +409,14 @@ class Ns3Comm(CommBase):
             info["n_raytrace"] += r.n_raytrace
             sinr_dl += [l.dl_sinr_db for l in r.links]
             sinr_ul += [l.ul_sinr_db for l in r.links]
+            lr = np.full((self.n_agents, len(LINK_FIELDS)), np.nan)
+            for l in r.links:
+                if l.ue < self.n_agents:
+                    lr[l.ue] = [getattr(l, f) for f in LINK_FIELDS]
+            link_step.append(lr)
+            info["ul_bytes"] += float(np.nansum(lr[:, LINK_FIELDS.index("ul_bytes")]))
+            info["dl_bytes"] += float(np.nansum(lr[:, LINK_FIELDS.index("dl_bytes")]))
+        self.link_rows.append(np.stack(link_step))
         # messages that can no longer be used count as lost in the trace
         t_k = k * self.dt
         for key in [key for key, v in self.pending.items() if t_k - v[0] > (self.max_age + 1) * self.dt]:
@@ -387,6 +426,31 @@ class Ns3Comm(CommBase):
         info["ul_sinr_db"] = float(np.nanmean(sinr_ul)) if np.isfinite(sinr_ul).any() else float("nan")
         return deliveries, info
 
+    def summary(self):
+        out = super().summary()
+        if not self.link_rows:
+            return out
+        L = np.stack(self.link_rows)              # (steps, envs, ues, fields)
+        F = {f: L[..., i] for i, f in enumerate(LINK_FIELDS)}
+        dur = L.shape[0] * self.dt
+        n_envs = L.shape[1]
+        mbps = lambda x: float(np.nansum(x) * 8 / dur / 1e6 / n_envs)   # per environment (= per cell)
+        ratio = lambda e, t: float(np.nansum(e) / max(np.nansum(t), 1))
+        out["throughput_mbps"] = {
+            # UDP bytes (message fragments + 24-byte header) received at the gNB relay (UL) and the UEs (DL)
+            "ul_cell": mbps(F["ul_bytes"]), "dl_cell": mbps(F["dl_bytes"]),
+            "ul_per_robot": mbps(F["ul_bytes"]) / self.n_agents, "dl_per_robot": mbps(F["dl_bytes"]) / self.n_agents,
+            "ul_cell_p50_step": float(np.nanpercentile(np.nansum(F["ul_bytes"], 2) * 8 / self.dt / 1e6, 50)),
+            "dl_cell_p50_step": float(np.nanpercentile(np.nansum(F["dl_bytes"], 2) * 8 / self.dt / 1e6, 50)),
+        }
+        out["phy"] = {"dl_bler": ratio(F["dl_tb_err"], F["dl_tb"]), "ul_bler": ratio(F["ul_tb_err"], F["ul_tb"]),
+                      "dl_mcs_mean": float(np.nanmean(F["dl_mcs"])), "ul_mcs_mean": float(np.nanmean(F["ul_mcs"])),
+                      "dl_sinr_db_mean": float(np.nanmean(F["dl_sinr_db"])),
+                      "ul_sinr_db_mean": float(np.nanmean(F["ul_sinr_db"])),
+                      "ul_backlog_mb_mean": float(np.nanmean(np.nansum(F["ul_backlog_bytes"], 2)) / 1e6),
+                      "ul_backlog_mb_max": float(np.nanmax(np.nansum(F["ul_backlog_bytes"], 2)) / 1e6)}
+        return out
+
     def close(self):
         if getattr(self, "_closed", True):
             return
@@ -394,6 +458,11 @@ class Ns3Comm(CommBase):
         for l in self.links:
             l.close()
         super().close()
+        d = self.args.comm_log_dir
+        if d and self.link_rows:
+            Path(d).mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(Path(d) / f"comm_link_{self.tag}.npz", link=np.stack(self.link_rows).astype(np.float32),
+                                fields=np.asarray(LINK_FIELDS), time_step=self.dt)
         d = self.args.comm_log_dir
         if d and self.trace:
             Path(d).mkdir(parents=True, exist_ok=True)

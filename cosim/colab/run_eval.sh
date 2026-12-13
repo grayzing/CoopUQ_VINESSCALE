@@ -5,7 +5,7 @@
 #
 # Conditions:
 #   perfect        ideal exchange (the paper's code path)
-#   fixed100       100 ms one-way latency, no loss
+#   fixed<ms>      constant one-way latency of <ms> ms, no loss (e.g. fixed100, fixed150)
 #   ns3_n78        ns-3 5G-LENA + Sionna RT, scenario defaults: 3.5 GHz, 100 MHz, mu=1, TDD DL|DL|DL|F|UL|
 #   ns3_mmw_tdd    35 GHz, 100 MHz, mu=3, TDD DL|DL|F|UL|UL| (DDSUU)
 #   ns3_mmw_fdd    35 GHz, mu=3, FDD with a 100 MHz DL BWP and a 100 MHz UL BWP
@@ -72,7 +72,7 @@ mkdir -p "$OUT"
 MMW="--frequency=35e9 --bandwidth=100e6 --numerology=3"
 case $COND in
     perfect)     COMM=() ;;
-    fixed100)    COMM=(--comm_model fixed --comm_latency_ms 100 --comm_loss 0) ;;
+    fixed[0-9]*) COMM=(--comm_model fixed --comm_latency_ms "${COND#fixed}" --comm_loss 0) ;;   # fixed<ms>
     ns3_n78)     COMM=(--comm_model ns3 --comm_prb_log "--comm_ns3_args=${NS3_RUN# }") ;;
     ns3_mmw_tdd) COMM=(--comm_model ns3 --comm_prb_log "--comm_ns3_args=$MMW --tddPattern=DL|DL|F|UL|UL|$NS3_RUN") ;;
     ns3_mmw_fdd) COMM=(--comm_model ns3 --comm_prb_log "--comm_ns3_args=$MMW --duplex=FDD$NS3_RUN") ;;
@@ -93,7 +93,7 @@ LOG="$OUT/log_${EXP}_seed_${SEED}.log"
 # group is killed after GRACE_S seconds and the run fails instead of holding its slot forever.
 setsid "$PYTHON" "$ROOT/onpolicy/scripts/eval/eval_unity.py" \
     --env_name unity --scenario_name 3_scenes --algorithm_name rmappo \
-    --experiment_name "$EXP" --seed "$SEED" --use_eval \
+    --experiment_name "$EXP" --seed "$SEED" --user_name "seed$SEED" --use_eval \
     --num_agents $NUM_ROBOTS --n_training_threads 1 --n_rollout_threads 1 \
     --use_centralized_V --data_chunk_length 20 \
     --eval_env_family "$FAM" --eval_scene "$SCENE" --unity_env_dir unity_envs \
