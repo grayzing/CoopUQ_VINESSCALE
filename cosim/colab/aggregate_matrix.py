@@ -119,6 +119,9 @@ def comm(files):
             dur = k * 0.2
             add("goodput_rx_mbps", s["delivered_msgs"] * s["payload_bytes"] * 8 / dur / 1e6, k)
             add("offered_rx_mbps", pairs * s["payload_bytes"] * 8 / dur / 1e6, k)
+            ul = s.get("throughput_mbps", {}).get("ul_cell")
+            if ul is not None:   # share of the offered UL message bytes that never reached the gNB (RLC drops)
+                add("ul_lost", max(0.0, 1 - ul / (s["sent_msgs"] * s["payload_bytes"] * 8 / dur / 1e6 * 1.0177)), k)
         for b, v in s.get("delivered_within_ms", {}).items():
             add(f"within_{b}ms", v, k)
         for key, v in s.get("throughput_mbps", {}).items():

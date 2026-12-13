@@ -108,9 +108,9 @@ def main():
     if ns3:
         md += ["", "## ns-3: throughput and radio", "",
                "Offered / delivered: feature messages (application layer, all receivers). UL / DL: UDP bytes received "
-               "at the gNB relay / at the robots per second (per cell). Grid: PRB x symbol share in use.", "",
+               "at the gNB relay / at the robots per second (per cell); UL bytes lost: share of the sent bytes (incl. 24-byte fragment headers) that never reached the gNB (dropped at the capped RLC buffer). Grid: PRB x symbol share in use.", "",
                "| robots | condition | offered (Mbit/s) | delivered (Mbit/s) | UL cell (Mbit/s) | DL cell (Mbit/s) "
-               "| UL / robot | DL / robot | UL BLER | DL BLER | UL MCS | DL MCS | UL backlog mean (MB) | UL grid | DL grid |",
+               "| UL / robot | DL / robot | UL BLER | DL BLER | UL MCS | DL MCS | UL bytes lost | UL grid | DL grid |",
                "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
         for key in ns3:
             md.append(f"| {key[1]} | {lab(key)} | " + " | ".join(
@@ -118,7 +118,7 @@ def main():
                                                   "tput_dl_cell_mbps")]
                 + [cell(key, k, "{:.1f}") for k in ("tput_ul_per_robot_mbps", "tput_dl_per_robot_mbps")]
                 + [cell(key, k) for k in ("ul_bler", "dl_bler")]
-                + [cell(key, k, "{:.1f}") for k in ("ul_mcs_mean", "dl_mcs_mean", "ul_backlog_mb_mean")]
+                + [cell(key, k, "{:.1f}") for k in ("ul_mcs_mean", "dl_mcs_mean")] + [cell(key, "ul_lost")]
                 + [cell(key, k, "{:.1f}%", 100) for k in ("prb_ul", "prb_dl")]) + " |")
     Path(f"{out}.md").write_text("\n".join(md) + "\n")
     print("\n".join(md))
