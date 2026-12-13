@@ -622,6 +622,7 @@ main(int argc, char* argv[])
     double ueTxPower = 23;  // dBm
     std::string pattern = "DL|DL|DL|F|UL|";
     std::string rlc = "AM";
+    uint32_t rlcBufBytes = 0; // 0: unlimited
     std::string scheduler = "ns3::NrMacSchedulerOfdmaPF";
     uint32_t gnbRows = 2, gnbCols = 2;
     int maxDepth = 2;
@@ -652,6 +653,9 @@ main(int argc, char* argv[])
                  duplex);
     cmd.AddValue("prbLog", "write PRB usage to <prbLog>_tb.csv, _slot.csv, _meta.json", prbLog);
     cmd.AddValue("rlc", "RLC mode for all bearers: AM or UM", rlc);
+    cmd.AddValue("rlcBufBytes",
+                 "RLC transmit buffer per bearer (B), 0 = unlimited; SDUs that do not fit are dropped",
+                 rlcBufBytes);
     cmd.AddValue("scheduler", "MAC scheduler TypeId", scheduler);
     cmd.AddValue("gnbRows", "gNB UPA rows", gnbRows);
     cmd.AddValue("gnbCols", "gNB UPA columns", gnbCols);
@@ -677,9 +681,10 @@ main(int argc, char* argv[])
     RngSeedManager::SetSeed(seed);
     RngSeedManager::SetRun(run);
 
-    // big messages: unlimited RLC buffers (0 = unlimited)
-    Config::SetDefault("ns3::NrRlcUm::MaxTxBufferSize", UintegerValue(0));
-    Config::SetDefault("ns3::NrRlcAm::MaxTxBufferSize", UintegerValue(0));
+    // big messages: unlimited RLC buffers by default (0 = unlimited). Under overload an unlimited buffer
+    // grows without bound (latency and memory); --rlcBufBytes caps it and drops what does not fit.
+    Config::SetDefault("ns3::NrRlcUm::MaxTxBufferSize", UintegerValue(rlcBufBytes));
+    Config::SetDefault("ns3::NrRlcAm::MaxTxBufferSize", UintegerValue(rlcBufBytes));
     Config::SetDefault("ns3::NrGnbRrc::QosFlowToRlcMapping",
                        StringValue(rlc == "UM" ? "RlcUmAlways" : "RlcAmAlways"));
     Config::SetDefault("ns3::SionnaRtChannelModel::Scenario", StringValue(scene));

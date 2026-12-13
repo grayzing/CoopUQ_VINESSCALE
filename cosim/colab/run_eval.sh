@@ -67,6 +67,8 @@ if [ -n "${LAYOUT:-}" ]; then
 fi
 mkdir -p "$OUT"
 
+# RLC_BUF_BYTES: cap of the RLC transmit buffer per bearer (ns-3 --rlcBufBytes; unset = unlimited)
+[ -n "${RLC_BUF_BYTES:-}" ] && NS3_RUN="$NS3_RUN --rlcBufBytes=$RLC_BUF_BYTES"
 MMW="--frequency=35e9 --bandwidth=100e6 --numerology=3"
 case $COND in
     perfect)     COMM=() ;;
@@ -85,7 +87,11 @@ cd "$OUT"
 rm -f "evaluating_${EXP}_seed_${SEED}.txt"
 echo "=== $EXP: seed $SEED, $EPISODES x $EPISODE_LENGTH steps, $THREADS threads, comm: ${COMM[*]:-perfect}"
 start=$(date +%s)
-"$PYTHON" "$ROOT/onpolicy/scripts/eval/eval_unity.py" \
+LOG="$OUT/log_${EXP}_seed_${SEED}.log"
+# The evaluation runs in its own process group under a watchdog: when it has raised (a traceback in
+# its log, e.g. ns-3 aborting) but does not exit, because its Unity workers keep it alive, the whole
+# group is killed after GRACE_S seconds and the run fails instead of holding its slot forever.
+setsid "$PYTHON" "$ROOT/onpolicy/scripts/eval/eval_unity.py" \
     --env_name unity --scenario_name 3_scenes --algorithm_name rmappo \
     --experiment_name "$EXP" --seed "$SEED" --use_eval \
     --num_agents $NUM_ROBOTS --n_training_threads 1 --n_rollout_threads 1 \
@@ -102,8 +108,21 @@ start=$(date +%s)
     --center_radius 5 --occupied_probability_threshold 0.5 --uq_threshold 0.3 \
     --discomfort_factor 1 --occ_cost_weight 0.5 --entropy_cost_weight 0.5 \
     --cost_horizon 3 --eval_traj_path "$OUT/${EXP}_traj.npz" --eval_forecast_path "$OUT/${EXP}_forecast.npz" "${COMM[@]}" \
-    > "$OUT/log_${EXP}_seed_${SEED}.log" 2>&1 \
-    || { echo "evaluation failed, see $OUT/log_${EXP}_seed_${SEED}.log"; tail -n 30 "$OUT/log_${EXP}_seed_${SEED}.log"; exit 1; }
+    > "$LOG" 2>&1 &
+pid=$!
+GRACE_S=${GRACE_S:-120}
+seen=0
+while kill -0 $pid 2>/dev/null; do
+    sleep 15
+    if grep -q "^Traceback (most recent call last)" "$LOG" 2>/dev/null; then
+        seen=$(( seen + 15 ))
+        if [ $seen -ge $GRACE_S ] && kill -0 $pid 2>/dev/null; then
+            echo "=== $EXP: evaluation raised but did not exit; killing its process group"
+            kill -TERM -- -$pid 2>/dev/null; sleep 10; kill -KILL -- -$pid 2>/dev/null
+        fi
+    fi
+done
+wait $pid || { echo "evaluation failed, see $LOG"; tail -n 30 "$LOG"; exit 1; }
 echo "=== $EXP: evaluation done in $(( $(date +%s) - start )) s"
 
 "$PYTHON" "$ROOT/onpolicy/scripts/eval/summarize_eval.py" --seed "$SEED" --result_dir "$OUT" "$EXP" | tee "$OUT/summary_${EXP}.txt"

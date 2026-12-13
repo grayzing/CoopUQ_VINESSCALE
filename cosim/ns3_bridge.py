@@ -92,6 +92,12 @@ def ns3_env():
                               capture_output=True, text=True, check=True).stdout.strip()
         env["PYTHONPATH"] = site
         env.pop("PYTHONHOME", None)
+    # Dr.Jit worker threads per ns-3 process (0: no pool, the ray tracer runs on the calling thread; "auto": one per core); see ns3/sitecustomize.py
+    threads = os.environ.get("COOPUQ_DRJIT_THREADS", "0")
+    if threads != "auto":
+        env["COOPUQ_DRJIT_THREADS"] = threads
+        here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ns3")
+        env["PYTHONPATH"] = os.pathsep.join(p for p in (here, env.get("PYTHONPATH")) if p)
     return env
 
 
