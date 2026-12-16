@@ -126,7 +126,9 @@ CoopUQ/
 │   ├── scenes/                 #   Exported radio scenes, one per layout
 │   └── install_ns3.sh          #   No-root installer of ns-3.49, 5G-LENA v5.3, sionna-rt 1.2.0
 ├── docs/
-│   └── cosim.md                # Full co-simulation guide: install, export, timing, limits
+│   ├── cosim.md                # Full co-simulation guide: install, export, timing, limits
+│   ├── ood_trials.md           # OOD results: perfect / fixed 150 ms / ns-3 n78, 3 trials
+│   └── figures/ood_trials/     #   Plots and per-trial CSV for that page
 ├── simulator/                  # Unity3D project that generates simulation scenes
 ├── unity_envs/                 # Unity3D simulator builds (downloaded separately)
 ```

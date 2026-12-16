@@ -53,6 +53,8 @@ if [ $WITH_NS3 = 1 ]; then
         JOBS=$(nproc) bash cosim/install_ns3.sh "$DEPS"
     fi
     source "$DEPS/env.sh"
+    # the scenario is linked from the repository: rebuild it when it changed (a no-op otherwise)
+    (cd "$NS3_DIR" && "$DEPS/sionna-env/bin/python" ./ns3 build coopuq-nr-cosim >/dev/null)
     log "ns-3 OK: $NS3_DIR"
 fi
 log "done"
