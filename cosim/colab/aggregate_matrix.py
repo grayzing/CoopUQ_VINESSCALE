@@ -34,8 +34,8 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from onpolicy.scripts.eval.summarize_eval import read_counts  # noqa: E402
 
-CONDS = ["perfect", "fixed100", "fixed150", "ns3_n78"]
-LABEL = {"perfect": "Perfect", "fixed100": "Fixed 100 ms", "fixed150": "Fixed 150 ms", "ns3_n78": "ns-3 n78"}
+CONDS = ["perfect", "none", "fixed100", "fixed150", "ns3_n78"]
+LABEL = {"perfect": "Perfect", "none": "No comm", "fixed100": "Fixed 100 ms", "fixed150": "Fixed 150 ms", "ns3_n78": "ns-3 n78"}
 FAMILIES = ["ood", "ood_denser", "ood_faster"]
 FAM_LABEL = {"ood": "unseen layouts", "ood_denser": "denser crowds", "ood_faster": "faster pedestrians"}
 EVENTS = ["success", "obstacle_collision", "npc_collision", "robot_collision", "timeout"]
@@ -49,6 +49,28 @@ def parse(exp):
     return m["cond"], m["fam"], int(m["n"] or 3), int(m["k"]), int(m["c"])
 
 
+# per-robot quality metrics printed by UnityCRunner.eval (onpolicy/runner/shared/unity_runner_cost.py), and the
+# count each is averaged over there: navigation time and path length over successful episodes, the rest per
+# ended episode, except the sharp-turn rate (per step; every chunk has the same number of steps)
+QUALITY = {"ANT": ("nt", "success"), "PL": ("pl", "success"), "ITR": ("itr", "end"), "SD": ("sd", "end"),
+           "STR": ("str", None), "AA": ("aa", "end")}
+AGENT_LINE = re.compile(r"Agent (\d+) - (.*)")
+
+
+def quality(text):
+    """{metric: per-robot array} from the last evaluation block."""
+    out = defaultdict(dict)
+    for m in AGENT_LINE.finditer(text):
+        for kv in m[2].split(","):
+            k, _, v = kv.strip().partition(": ")
+            if k in QUALITY:
+                try:
+                    out[k][int(m[1])] = float(v)
+                except ValueError:
+                    pass
+    return {k: np.array([d[i] for i in sorted(d)]) for k, d in out.items()}
+
+
 def navigation(files):
     tot = defaultdict(float)
     for f in files:
@@ -56,14 +78,28 @@ def navigation(files):
         if "ANT" not in text:
             continue
         text = text[text.rindex("total_num_steps"):]
-        tot["n"] += read_counts(text, "end counts").sum()
+        end = read_counts(text, "end counts").sum(axis=0)
+        succ = read_counts(text, "success_count").sum(axis=0)
+        tot["n"] += end.sum()
         for e in EVENTS:
             tot[e] += read_counts(text, e + "_count").sum()
+        for k, v in quality(text).items():
+            name, wkey = QUALITY[k]
+            w = {"success": succ, "end": end, None: np.ones_like(end)}[wkey]
+            ok = np.isfinite(v) & (w > 0)
+            if k == "SD":
+                ok &= v > 0                     # robots that never had a pedestrian inside 0.5 m report 0
+            tot[name] += float((v[ok] * w[ok]).sum())
+            tot[name + "_w"] += float(w[ok].sum())
     if not tot["n"]:
         return None
     n = tot["n"]
-    return dict(episodes=n, sr=tot["success"] / n, cr_obstacle=tot["obstacle_collision"] / n,
-                cr_human=tot["npc_collision"] / n, cr_robot=tot["robot_collision"] / n, tr=tot["timeout"] / n)
+    out = dict(episodes=n, sr=tot["success"] / n, cr_obstacle=tot["obstacle_collision"] / n,
+               cr_human=tot["npc_collision"] / n, cr_robot=tot["robot_collision"] / n, tr=tot["timeout"] / n)
+    for name, _ in QUALITY.values():
+        if tot[name + "_w"]:
+            out[name] = tot[name] / tot[name + "_w"]
+    return out
 
 
 GT = {0: "sim", 1: "lidar_ego", 2: "lidar_union"}   # onpolicy/utils/forecast_metrics.py
@@ -222,6 +258,12 @@ def main():
                   f"{fmt(r, 'episodes', '{:.0f}')} | " + " | ".join(fmt(r, k) for k in
                   ("sr", "cr_obstacle", "cr_human", "cr_robot", "tr", "wmse_1", "ssim_1", "iou_1", "wmse_5", "ssim_5", "iou_5")) + " |")
     md += ["", "Forecast metrics above: against the simulator's occupancy (outside of the arena left out).", "",
+           "## Navigation quality", "",
+           "| robots | condition | NT (s) | PL (m) | ITR (%) ↓ | SD (m) ↑ | STR ↓ | AA (m/s) ↓ |", "|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        md.append(f"| {r['robots']} | {LABEL.get(r['condition'], r['condition'])} | " + " | ".join(
+            [fmt(r, k, "{:.2f}") for k in ("nt", "pl", "itr", "sd")] + [fmt(r, "str"), fmt(r, "aa", "{:.2f}")]) + " |")
+    md += ["",
            "## Forecasts against LiDAR occupancy (what the forecaster is trained on)", "",
            "| robots | condition | ego LiDAR WMSE@1 | SSIM@1 | IoU@1 | WMSE@5 | SSIM@5 | IoU@5 "
            "| all-robot LiDAR WMSE@1 | SSIM@1 | IoU@1 | WMSE@5 | SSIM@5 | IoU@5 |",

@@ -5,6 +5,7 @@
 #
 # Conditions:
 #   perfect        ideal exchange (the paper's code path)
+#   none           no exchange: every peer message is lost, each robot forecasts from its own features
 #   fixed<ms>      constant one-way latency of <ms> ms, no loss (e.g. fixed100, fixed150)
 #   ns3_n78        ns-3 5G-LENA + Sionna RT, scenario defaults: 3.5 GHz, 100 MHz, mu=1, TDD DL|DL|DL|F|UL|
 #   ns3_mmw_tdd    35 GHz, 100 MHz, mu=3, TDD DL|DL|F|UL|UL| (DDSUU)
@@ -72,6 +73,7 @@ mkdir -p "$OUT"
 MMW="--frequency=35e9 --bandwidth=100e6 --numerology=3"
 case $COND in
     perfect)     COMM=() ;;
+    none)        COMM=(--comm_model fixed --comm_latency_ms 0 --comm_loss 1) ;;
     fixed[0-9]*) COMM=(--comm_model fixed --comm_latency_ms "${COND#fixed}" --comm_loss 0) ;;   # fixed<ms>
     ns3_n78)     COMM=(--comm_model ns3 --comm_prb_log "--comm_ns3_args=${NS3_RUN# }") ;;
     ns3_mmw_tdd) COMM=(--comm_model ns3 --comm_prb_log "--comm_ns3_args=$MMW --tddPattern=DL|DL|F|UL|UL|$NS3_RUN") ;;

@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Mean and spread over trials of the OOD x team-size x communication matrix.
 
-    python cosim/colab/aggregate_trials.py <results> [--conds perfect,fixed150,ns3_n78] [--out <results>/trials]
+    python cosim/colab/aggregate_trials.py <results> [--conds perfect,none,fixed150,ns3_n78] [--out <results>/trials]
 
 A trial is one run of the whole protocol with its own seed (cosim/colab/run_queue.sh <...>:<seed>):
 seed 1 in <results>/ood, seed s in <results>/ood_seed<s>. Each trial is scored as in
@@ -25,7 +25,7 @@ from cosim.colab.aggregate_matrix import CONDS, LABEL, collect  # noqa: E402
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("results")
-    ap.add_argument("--conds", default="perfect,fixed150,ns3_n78")
+    ap.add_argument("--conds", default="perfect,none,fixed150,ns3_n78")
     ap.add_argument("--chunks", type=int, default=36, help="chunks of a complete trial of one test")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
@@ -79,21 +79,31 @@ def main():
     lab = lambda key: LABEL.get(key[0], key[0])
     keys = sorted(stats, key=order)
     md = ["# CoopUQ under communication conditions: OOD, 3 trials", "",
-          "Mean over trials ± standard deviation over trials. Each trial: 8 episodes x 600 steps in each of the "
+          "Mean over trials ± standard deviation over trials. Each trial: 8 episodes x 300 steps in each of the "
           "9 OOD environments (unseen layouts, denser crowds, faster pedestrians; families weighted equally). "
           "Forecast metrics against the simulator's occupancy.", "",
           "| robots | condition | trials | robot episodes / trial | SR ↑ | CR obstacle ↓ | CR human ↓ | CR robot ↓ | TR ↓ "
-          "| WMSE@1 ↓ | SSIM@1 ↑ | WMSE@5 ↓ | SSIM@5 ↑ |",
-          "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+          "| WMSE@1 ↓ | SSIM@1 ↑ | IoU@1 ↑ | WMSE@5 ↓ | SSIM@5 ↑ | IoU@5 ↑ |",
+          "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for key in keys:
         md.append(f"| {key[1]} | {lab(key)} | {','.join(map(str, stats[key][3]))} | {cell(key, 'episodes', '{:.0f}')} | "
                   + " | ".join(cell(key, k) for k in ("sr", "cr_obstacle", "cr_human", "cr_robot", "tr",
-                                                       "wmse_1", "ssim_1", "wmse_5", "ssim_5")) + " |")
-    md += ["", "## Forecasts against LiDAR occupancy", "",
-           "| robots | condition | ego WMSE@1 | ego SSIM@1 | all-robot WMSE@1 | all-robot SSIM@1 |", "|---|---|---|---|---|---|"]
+                                                       "wmse_1", "ssim_1", "iou_1", "wmse_5", "ssim_5", "iou_5")) + " |")
+    md += ["", "## Navigation quality", "",
+           "NT, PL: navigation time and path length of successful episodes. ITR: share of steps with a pedestrian "
+           "within 0.5 m (%). SD: mean closest pedestrian distance during those steps. STR: share of steps with a "
+           "sharp turn (|angular action| ≥ 0.8). AA: summed absolute speed change per episode (m/s).", "",
+           "| robots | condition | NT (s) | PL (m) | ITR (%) ↓ | SD (m) ↑ | STR ↓ | AA (m/s) ↓ |", "|---|---|---|---|---|---|---|---|"]
     for key in keys:
         md.append(f"| {key[1]} | {lab(key)} | " + " | ".join(
-            cell(key, k) for k in ("wmse_1_lidar_ego", "ssim_1_lidar_ego", "wmse_1_lidar_union", "ssim_1_lidar_union")) + " |")
+            [cell(key, k, "{:.2f}") for k in ("nt", "pl", "itr", "sd")] + [cell(key, "str")] + [cell(key, "aa", "{:.2f}")]) + " |")
+    md += ["", "## Forecasts against LiDAR occupancy", "",
+           "| robots | condition | ego WMSE@1 | ego SSIM@1 | ego IoU@1 | all-robot WMSE@1 | all-robot SSIM@1 | all-robot IoU@1 |",
+           "|---|---|---|---|---|---|---|---|"]
+    for key in keys:
+        md.append(f"| {key[1]} | {lab(key)} | " + " | ".join(
+            cell(key, k) for k in ("wmse_1_lidar_ego", "ssim_1_lidar_ego", "iou_1_lidar_ego",
+                                   "wmse_1_lidar_union", "ssim_1_lidar_union", "iou_1_lidar_union")) + " |")
     comm_keys = [k for k in keys if "fresh" in stats[k][0]]
     md += ["", "## Feature exchange: freshness and end-to-end latency", "",
            "End-to-end latency: from the sending robot's socket through the gNB relay to the receiving robot, "
